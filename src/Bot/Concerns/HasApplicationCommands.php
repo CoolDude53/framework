@@ -3,10 +3,11 @@
 namespace Laracord\Bot\Concerns;
 
 use Discord\Parts\Interactions\Command\Option;
-use Illuminate\Support\Arr;
+use Illuminate\Support\Collection;
 use Laracord\Bot\Hook;
-use Laracord\Commands\ApplicationCommand;
 use Laracord\Commands\ContextMenu;
+use RuntimeException;
+use Throwable;
 
 use function React\Async\await;
 use function React\Promise\all;
@@ -24,163 +25,35 @@ trait HasApplicationCommands
     protected array $contextMenus = [];
 
     /**
+     * Application command synchronization failures from the current boot.
+     *
+     * @var array<int, array{scope: string, commands: array<int, string>, exception: Throwable}>
+     */
+    protected array $applicationCommandSyncFailures = [];
+
+    /**
      * Register the bot application commands.
      */
     protected function bootApplicationCommands(): self
     {
-        $normalize = function ($data) use (&$normalize) {
-            if (is_object($data)) {
-                $data = (array) $data;
-            }
-
-            if (is_array($data)) {
-                ksort($data);
-
-                return array_map($normalize, $data);
-            }
-
-            return $data;
-        };
-
-        $existing = [];
-
-        $existing[] = $this->discord->application->commands->freshen();
-
-        foreach ($this->discord->guilds as $guild) {
-            $existing[] = $guild->commands->freshen();
-        }
-
-        $existing = all($existing)->then(fn ($commands) => collect($commands)
-            ->flatMap(fn ($command) => $command->toArray())
-            ->map(fn ($command) => collect($command->getCreatableAttributes())
-                ->merge([
-                    'id' => $command->id,
-                    'guild_id' => $command->guild_id ?? null,
-                    'dm_permission' => $command->guild_id ? null : ($command->dm_permission ?? false),
-                    'default_permission' => $command->default_permission ?? true,
-                ])
-                ->all()
-            )
-            ->map(fn ($command) => array_merge($command, [
-                'options' => json_decode(json_encode($command['options'] ?? []), true),
-            ]))
-            ->filter(fn ($command) => filled($command))
-            ->keyBy('name')
-        );
-
-        $existing = await($existing);
-        $existing = collect($existing);
-
         $registered = collect($this->slashCommands)
             ->merge($this->contextMenus)
             ->filter(fn ($command) => $command->isEnabled())
-            ->mapWithKeys(function ($command) {
-                $attributes = $command->create()->getCreatableAttributes();
+            ->values();
 
-                $attributes = collect($attributes)
-                    ->merge([
-                        'guild_id' => $command->getGuild() ?? null,
-                        'dm_permission' => ! $command->getGuild() ? $command->canDirectMessage() : null,
-                        'nsfw' => $command->isNsfw(),
-                    ])
-                    ->sortKeys()
-                    ->all();
-
-                return [$command->getName() => [
-                    'state' => $command,
-                    'attributes' => $attributes,
-                ]];
-            });
-
-        $created = $registered->reject(fn ($command, $name) => $existing->has($name))->filter();
-        $deleted = $existing->reject(fn ($command, $name) => $registered->has($name))->filter();
-
-        $updated = $registered
-            ->map(function ($command) {
-                $attributes = collect($command['attributes'])
-                    ->reject(fn ($value) => blank($value))
-                    ->all();
-
-                return array_merge($command, ['attributes' => $attributes]);
-            })
-            ->filter(function ($command, $name) use ($existing, $normalize) {
-                if (! $existing->has($name)) {
-                    return false;
-                }
-
-                $current = collect($existing->get($name))
-                    ->forget('id')
-                    ->reject(fn ($value) => blank($value));
-
-                $attributes = collect($command['attributes'])
-                    ->reject(fn ($value) => blank($value));
-
-                $keys = collect($current->keys())
-                    ->merge($attributes->keys())
-                    ->unique();
-
-                foreach ($keys as $key) {
-                    $attribute = $current->get($key);
-                    $value = $attributes->get($key);
-
-                    $attribute = $normalize($attribute);
-                    $value = $normalize($value);
-
-                    if ($attribute === $value) {
-                        continue;
-                    }
-
-                    return true;
-                }
-
-                return false;
-            })
-            ->each(function ($command) use ($existing) {
-                $state = $existing->get($command['state']->getName());
-
-                $current = Arr::get($command, 'attributes.guild_id');
-                $existing = Arr::get($state, 'guild_id');
-
-                if ($current && ! $existing) {
-                    $this->unregisterApplicationCommand($state['id']);
-                }
-
-                if ((! $current && $existing) || $current !== $existing) {
-                    $this->unregisterApplicationCommand($state['id'], $existing);
-                }
-            });
-
-        if ($updated->isNotEmpty()) {
-            $this->logger->warning("Updating <fg=yellow>{$updated->count()}</> application command(s).");
-
-            $updated->each(function ($command) {
-                $state = $command['state'];
-
-                $this->registerApplicationCommand($state);
-            });
-        }
-
-        if ($deleted->isNotEmpty()) {
-            $this->logger->warning("Deleting <fg=yellow>{$deleted->count()}</> application command(s).");
-
-            $deleted->each(fn ($command) => $this->unregisterApplicationCommand($command['id'], $command['guild_id'] ?? null));
-        }
-
-        if ($created->isNotEmpty()) {
-            $this->logger->info("Creating <fg=blue>{$created->count()}</> new application command(s).");
-
-            $created->each(fn ($command) => $this->registerApplicationCommand($command['state']));
-        }
+        $this->synchronizeApplicationCommands($registered);
 
         if ($registered->isEmpty()) {
             return $this;
         }
 
-        $registered->each(function ($command, $name) {
-            $this->registerInteractions($name, $command['state']->interactions());
+        $registered->each(function ($command) {
+            $name = $command->getName();
 
-            if ($command['state'] instanceof ContextMenu) {
-                $menu = $command['state'];
+            $this->registerInteractions($name, $command->interactions());
+
+            if ($command instanceof ContextMenu) {
+                $menu = $command;
 
                 $this->discord->listenCommand(
                     $name,
@@ -191,8 +64,6 @@ trait HasApplicationCommands
 
                 return;
             }
-
-            $command = $command['state'];
 
             $subcommands = collect($command->getRegisteredOptions())
                 ->filter(fn (Option $option) => $option->type === Option::SUB_COMMAND)
@@ -232,46 +103,237 @@ trait HasApplicationCommands
     }
 
     /**
-     * Register the specified application command.
+     * Synchronize all application command scopes with Discord.
      */
-    protected function registerApplicationCommand(ApplicationCommand $command): void
+    protected function synchronizeApplicationCommands(Collection $commands): void
     {
-        if ($command->getGuild()) {
-            $guild = $this->discord->guilds->get('id', $command->getGuild());
+        $this->applicationCommandSyncFailures = [];
 
-            if (! $guild) {
-                $this->logger->warning("The <fg=yellow>{$command->getName()}</> command failed to register because the guild <fg=yellow>{$command->getGuild()}</> could not be found.");
+        $desired = $commands->groupBy(fn ($command) => $this->applicationCommandScope($command->getGuild()));
+        $scopes = collect([
+            'global' => [
+                'label' => 'global',
+                'repository' => $this->discord->application->commands,
+            ],
+        ]);
 
-                return;
-            }
-
-            $guild->commands->save($command->create());
-
-            return;
+        foreach ($this->discord->guilds as $guild) {
+            $scopes->put($this->applicationCommandScope($guild->id), [
+                'label' => "guild {$guild->id}",
+                'repository' => $guild->commands,
+            ]);
         }
 
-        $this->discord->application->commands->save($command->create());
+        $desired->keys()
+            ->reject(fn (string $scope) => $scopes->has($scope))
+            ->each(function (string $scope) use ($desired) {
+                $guildId = str($scope)->after('guild:')->toString();
+                $exception = new RuntimeException("Guild {$guildId} is not available to the Discord client.");
+
+                $this->recordApplicationCommandSyncFailure(
+                    "guild {$guildId}",
+                    $this->applicationCommandIdentities($desired->get($scope)),
+                    $exception,
+                );
+            });
+
+        $reads = $scopes->map(fn (array $scope) => $scope['repository']->freshen()->then(
+            fn ($repository) => ['repository' => $repository],
+            fn (Throwable $exception) => ['exception' => $exception],
+        ));
+
+        $reads = collect(await(all($reads->all())));
+        $writes = [];
+
+        foreach ($scopes as $scopeKey => $scope) {
+            $scopeCommands = collect($desired->get($scopeKey, []));
+            $identities = $this->applicationCommandIdentities($scopeCommands);
+            $read = $reads->get($scopeKey);
+
+            if (isset($read['exception'])) {
+                $this->recordApplicationCommandSyncFailure(
+                    $scope['label'],
+                    $identities,
+                    $read['exception'],
+                );
+
+                continue;
+            }
+
+            try {
+                $payload = $this->applicationCommandPayloads($scopeCommands, $scopeKey === 'global');
+            } catch (Throwable $exception) {
+                $this->recordApplicationCommandSyncFailure($scope['label'], $identities, $exception);
+
+                continue;
+            }
+
+            $current = collect($read['repository']->toArray())
+                ->map(fn ($command) => $command->getCreatableAttributes())
+                ->all();
+
+            if ($this->normalizeApplicationCommandSet($current) === $this->normalizeApplicationCommandSet($payload)) {
+                $this->logger->debug("Application commands for {$scope['label']} are already synchronized.");
+
+                continue;
+            }
+
+            $this->logger->info('Synchronizing <fg=blue>'.count($payload)."</> application command(s) for {$scope['label']}.");
+
+            $writes[$scopeKey] = $scope['repository']->bulkOverwrite($payload)->then(
+                fn () => ['synchronized' => true],
+                fn (Throwable $exception) => ['exception' => $exception],
+            );
+        }
+
+        if ($writes) {
+            $results = collect(await(all($writes)));
+
+            foreach ($results as $scopeKey => $result) {
+                if (! isset($result['exception'])) {
+                    continue;
+                }
+
+                $scope = $scopes->get($scopeKey);
+                $this->recordApplicationCommandSyncFailure(
+                    $scope['label'],
+                    $this->applicationCommandIdentities(collect($desired->get($scopeKey, []))),
+                    $result['exception'],
+                );
+            }
+        }
+
+        if ($this->hasApplicationCommandSyncFailures()) {
+            $count = count($this->applicationCommandSyncFailures);
+            $this->logger->error("Application command synchronization completed with {$count} failed scope(s). The bot will continue in a degraded state.");
+        }
     }
 
     /**
-     * Unregister the specified application command.
+     * Build the canonical command payload for a Discord scope.
      */
-    protected function unregisterApplicationCommand(string $id, ?string $guildId = null): void
+    protected function applicationCommandPayloads(Collection $commands, bool $global): array
     {
-        if ($guildId) {
-            $guild = $this->discord->guilds->get('id', $guildId);
+        $payloads = [];
 
-            if (! $guild) {
-                $this->logger->warning("The command with ID <fg=yellow>{$id}</> failed to unregister because the guild <fg=yellow>{$guildId}</> could not be found.");
+        foreach ($commands as $command) {
+            $identity = $this->applicationCommandIdentity($command);
 
-                return;
+            if (isset($payloads[$identity])) {
+                throw new RuntimeException("Duplicate application command [{$identity}] in the same Discord scope.");
             }
 
-            $guild->commands->delete($id);
+            $payload = $command->create()->getCreatableAttributes();
+            $payload['type'] = $command->getType();
+            $payload['nsfw'] = $command->isNsfw();
 
-            return;
+            if ($global) {
+                $payload['dm_permission'] = $command->canDirectMessage();
+            } else {
+                unset($payload['dm_permission'], $payload['contexts'], $payload['integration_types']);
+            }
+
+            $payloads[$identity] = $payload;
         }
 
-        $this->discord->application->commands->delete($id);
+        ksort($payloads);
+
+        return array_values($payloads);
+    }
+
+    /**
+     * Normalize a Discord command set for stable comparisons.
+     */
+    protected function normalizeApplicationCommandSet(array $commands): array
+    {
+        $normalized = [];
+
+        foreach ($commands as $command) {
+            $command = $this->normalizeApplicationCommandValue($command);
+            unset($command['id'], $command['application_id'], $command['guild_id'], $command['version'], $command['default_permission']);
+
+            $command['type'] ??= 1;
+            $command['nsfw'] ??= false;
+
+            if ($command['type'] === 1) {
+                $command['options'] ??= [];
+            }
+
+            $identity = $command['type'].':'.$command['name'];
+            $normalized[$identity] = $this->normalizeApplicationCommandValue($command);
+        }
+
+        ksort($normalized);
+
+        return $normalized;
+    }
+
+    /**
+     * Recursively normalize Discord values without reordering list values.
+     */
+    protected function normalizeApplicationCommandValue(mixed $value): mixed
+    {
+        if (is_object($value)) {
+            $value = json_decode(json_encode($value), true);
+        }
+
+        if (! is_array($value)) {
+            return $value;
+        }
+
+        if (! array_is_list($value)) {
+            ksort($value);
+        }
+
+        return array_map(fn ($item) => $this->normalizeApplicationCommandValue($item), $value);
+    }
+
+    /**
+     * Get a command's identity within a Discord scope.
+     */
+    protected function applicationCommandIdentity($command): string
+    {
+        return $command->getType().':'.$command->getName();
+    }
+
+    /**
+     * Get the command identities for a Discord scope.
+     */
+    protected function applicationCommandIdentities(Collection $commands): array
+    {
+        return $commands
+            ->map(fn ($command) => $this->applicationCommandIdentity($command))
+            ->sort()
+            ->values()
+            ->all();
+    }
+
+    /**
+     * Get the internal key for a Discord command scope.
+     */
+    protected function applicationCommandScope(?string $guildId): string
+    {
+        return $guildId ? "guild:{$guildId}" : 'global';
+    }
+
+    /**
+     * Record and report a command synchronization failure.
+     */
+    protected function recordApplicationCommandSyncFailure(string $scope, array $commands, Throwable $exception): void
+    {
+        $this->applicationCommandSyncFailures[] = compact('scope', 'commands', 'exception');
+
+        $identities = $commands ? implode(', ', $commands) : 'none';
+        $class = $exception::class;
+
+        $this->logger->error("Application command synchronization failed for {$scope} ({$identities}): [{$class}] {$exception->getMessage()}.");
+    }
+
+    /**
+     * Determine whether the current boot has command synchronization failures.
+     */
+    protected function hasApplicationCommandSyncFailures(): bool
+    {
+        return $this->applicationCommandSyncFailures !== [];
     }
 }

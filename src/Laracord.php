@@ -107,7 +107,11 @@ class Laracord
                     $name .= " <fg=gray>(Shard {$this->getShardId()})</>";
                 }
 
-                $this->logger->info("Successfully booted {$name} with {$status}.");
+                if ($this->hasApplicationCommandSyncFailures()) {
+                    $this->logger->warning("Booted {$name} with {$status}, but application command synchronization is degraded.");
+                } else {
+                    $this->logger->info("Successfully booted {$name} with {$status}.");
+                }
 
                 $this
                     ->showCommands()
