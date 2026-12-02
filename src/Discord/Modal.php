@@ -3,6 +3,8 @@
 namespace Laracord\Discord;
 
 use Discord\Builders\Components\ActionRow;
+use Discord\Builders\Components\Label;
+use Discord\Builders\Components\TextDisplay;
 use Discord\Builders\Components\TextInput;
 use Discord\Parts\Interactions\Interaction;
 use Exception;
@@ -161,14 +163,26 @@ class Modal
      */
     public function getComponents(): array
     {
-        $components = collect($this->components);
-        //            ->map(fn ($component) => ActionRow::new()->addComponent($component));
+        $components = collect($this->components)
+            ->map(fn ($component) => $this->isTopLevelComponent($component)
+                ? $component
+                : ActionRow::new()->addComponent($component));
 
         if ($components->isEmpty()) {
             throw new Exception('The modal must have at least one component.');
         }
 
         return $components->all();
+    }
+
+    /**
+     * Determine whether a component is already valid at the top level of a modal.
+     */
+    protected function isTopLevelComponent(mixed $component): bool
+    {
+        return $component instanceof ActionRow
+            || $component instanceof Label
+            || $component instanceof TextDisplay;
     }
 
     /**
